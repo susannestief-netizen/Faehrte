@@ -26,12 +26,17 @@ h2{font-size:19px;margin-top:20px}
 #terrain{display:flex;gap:8px}
 .ter{background:#7a5a36;color:#fff}
 .mark{background:#7a5a36;color:#fff;border:2px solid #fff;border-radius:6px;text-align:center;font:bold 15px/24px system-ui}
+select{font:inherit;padding:6px}
+p{margin-bottom:8px}
+#alarm{display:none;position:fixed;left:0;right:0;top:0;z-index:3000;background:#d11;color:#fff;font:bold 30px/1.3 system-ui;text-align:center;padding:calc(24px + env(safe-area-inset-top)) 16px 24px}
 #lock{display:none;position:fixed;inset:0;z-index:2000;background:#000;color:#888;text-align:center;padding:40vh 24px 0;user-select:none;-webkit-user-select:none;touch-action:none}
 </style>
 </head>
 <body>
 <h1>Suchhund Fährte</h1>
 <p id="status">Bereit. Drücke „Start“.</p>
+<div id="alarm"></div>
+<p><label>Hund läuft vor mir: <select id="leash"><option value="5">5 m</option><option value="10" selected>10 m</option></select></label></p>
 <div id="map"></div>
 <button id="start" class="main">Start: Weg aufzeichnen</button>
 <button id="item" class="item" disabled>Gegenstand liegt HIER</button>
@@ -60,7 +65,9 @@ let map = null, layer = null, me = null;
 
 if (window.L) {
   map = L.map('map').setView([51.2, 10.4], 6);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(map);
+  const street = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 20, maxNativeZoom: 19, attribution: '© OpenStreetMap'}).addTo(map);
+  const sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {maxZoom: 20, maxNativeZoom: 18, attribution: 'Bilder © Esri'});
+  L.control.layers({'Karte': street, 'Satellit': sat}, null, {collapsed: false}).addTo(map);
   layer = L.layerGroup().addTo(map);
 } else {
   $('map').textContent = 'Karte nicht geladen (kein Internet). Die Aufzeichnung geht trotzdem.';
@@ -123,7 +130,9 @@ function drawTracks() {
     const li = el('li', `${t.name}: ${Math.round(length(t))} m, ${t.items.length} Gegenstände`);
     li.append(el('br'),
       el('button', 'Anzeigen', () => { if (watch !== null) return alert('Erst die Aufzeichnung stoppen.'); shown = t; draw(true); $('map').scrollIntoView(); }),
+      el('button', 'Hund suchen lassen', () => startSearch(t)),
       el('button', 'Löschen', () => {
+        if (watch !== null) return alert('Erst stoppen.');
         if (t === current || !confirm('Diese Fährte löschen?')) return;
         tracks = tracks.filter(x => x !== t);
         if (shown === t) shown = null;
@@ -137,6 +146,58 @@ function enable(on) {
   document.querySelectorAll('#item, .ter').forEach(b => b.disabled = !on);
 }
 
+let searching = false, warned = new Set(), audio = null, alarmTimer;
+
+function say(text) {
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'de-DE';
+  speechSynthesis.speak(u);
+}
+function beep() {
+  if (!audio) return;
+  audio.resume();
+  [0, 0.35, 0.7].forEach(t => {
+    const o = audio.createOscillator();
+    o.frequency.value = 880; o.connect(audio.destination);
+    o.start(audio.currentTime + t); o.stop(audio.currentTime + t + 0.2);
+  });
+}
+function warn(text) {
+  $('alarm').textContent = text; $('alarm').style.display = 'block';
+  clearTimeout(alarmTimer);
+  alarmTimer = setTimeout(() => $('alarm').style.display = 'none', 6000);
+  beep(); say(text);
+}
+function startSearch(t) {
+  if (watch !== null) return alert('Erst stoppen.');
+  if (!t.items.length) return alert('Diese Fährte hat keine Gegenstände.');
+  searching = true; warned = new Set(); shown = t;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  } catch (e) {}
+  beep(); say('Suche gestartet');
+  watch = navigator.geolocation.watchPosition(onPos, onError, {enableHighAccuracy: true, maximumAge: 0});
+  keepAwake(); draw(true);
+  $('start').textContent = 'Suche beenden'; $('start').className = 'stop';
+  $('lockBtn').disabled = false;
+  $('status').textContent = 'Suche GPS-Signal …';
+  scrollTo(0, 0);
+}
+function searchPos(pos, acc) {
+  const dist = shown.items.map(g => meters(pos, g.pos));
+  dist.forEach((d, i) => {
+    if (d <= Number($('leash').value) && !warned.has(i) && !shown.items[i].found) {
+      warned.add(i);
+      warn(`Achtung! Hund am Gegenstand ${i + 1}`);
+    }
+  });
+  const open = dist.map((d, i) => [d, i]).filter(([d, i]) => !shown.items[i].found).sort((a, b) => a[0] - b[0])[0];
+  $('status').textContent = open ? `Gegenstand ${open[1] + 1} in ${Math.round(open[0])} m (GPS ±${acc} m)` : 'Alle Gegenstände gefunden.';
+}
+
 function onPos(p) {
   const acc = Math.round(p.coords.accuracy), pos = [p.coords.latitude, p.coords.longitude];
   if (acc > 30) {
@@ -145,6 +206,14 @@ function onPos(p) {
     return;
   }
   here = pos; here.acc = acc;
+  if (searching) {
+    draw();
+    if (map) {
+      if (me) me.setLatLng(pos); else me = L.circleMarker(pos, {radius: 7, color: '#d11', fillOpacity: 1}).addTo(map);
+      map.setView(pos, Math.max(map.getZoom(), 18));
+    }
+    return searchPos(pos, acc);
+  }
   enable(true);
   const part = current.parts[current.parts.length - 1];
   if (!part.length || meters(part[part.length - 1], pos) >= 3) { part.push([pos[0], pos[1]]); save(); }
@@ -178,6 +247,15 @@ function start() {
 function stop() {
   navigator.geolocation.clearWatch(watch); watch = null;
   if (wake) wake.release().catch(() => {});
+  if (searching) {
+    searching = false; here = null;
+    if (me) { me.remove(); me = null; }
+    $('alarm').style.display = 'none';
+    $('start').textContent = 'Start: Weg aufzeichnen'; $('start').className = 'main';
+    $('lockBtn').disabled = true;
+    $('status').textContent = 'Suche beendet.';
+    draw(true); return;
+  }
   if (!current.items.length && !current.marks.length && !current.parts.flat().length) { tracks = tracks.filter(t => t !== current); shown = null; }
   current = null; here = null;
   if (me) { me.remove(); me = null; }
@@ -212,7 +290,7 @@ $('lock').oncontextmenu = e => e.preventDefault();
 // Nach einer Unterbrechung neuen Wegabschnitt beginnen, damit keine falsche gerade Linie entsteht
 document.addEventListener('visibilitychange', () => {
   if (watch === null) return;
-  if (document.hidden) { if (current.parts[current.parts.length - 1].length) current.parts.push([]); save(); }
+  if (document.hidden) { if (current && current.parts[current.parts.length - 1].length) current.parts.push([]); save(); }
   else keepAwake();
 });
 
